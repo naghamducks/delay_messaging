@@ -44,6 +44,8 @@ Suppose Device A needs to send a message to Device C, but they cannot connect di
 
 Messages may therefore take time to arrive. Delivery is not guaranteed, particularly when devices never encounter a suitable relay.
 
+Multiple open connections on one phone may work, subject to the phone, Android BLE stack, and plugin behavior; the code doesn’t enforce a connection limit or serialize attempts.
+
 ## Technology Stack
 
 | Component | Technology |
