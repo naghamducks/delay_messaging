@@ -50,14 +50,14 @@ Multiple open connections on one phone may work, subject to the phone, Android B
 
 | Component | Technology |
 |---|---|
-| Mobile application | Flutter |
-| Programming language | Dart |
+| Mobile application | Flutter 3.38.9|
+| Programming language | Dart   3.10.8|
 | Device communication | Bluetooth Low Energy (BLE) |
 | Networking model | Delay-Tolerant Networking (DTN) |
-| Routing protocol | PRoPHET |
+| Routing protocol | PRoPHET v2|
 | High-priority routing | PRoPHET Broadcast Router extension |
-| Local data storage | Hive |
-| Mapping | MapLibre with locally stored map data |
+| Local data storage | Hive 2.2.3|
+| Mapping | MapLibre with locally stored map data of Lebanon |
 
 ## Project Structure
 
