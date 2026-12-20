@@ -59,6 +59,38 @@ class DTNProvider extends ChangeNotifier {
     _persistNames();
   }
 
+  void _mergeNearbyDevice(
+    String bleId,
+    String nodeId,
+    String name, {
+    double? strength,
+    bool? connected,
+  }) {
+    final matches = _nearbyDevices.where((d) =>
+        d.id == bleId ||
+        d.id == nodeId ||
+        _peerDtnIds[d.id] == nodeId).toList();
+
+    final wasConnected = matches.any((d) => d.isConnected);
+
+    final signal = strength ??
+        (matches.isNotEmpty ? matches.first.signalStrength : 0.05);
+
+    _nearbyDevices.removeWhere((d) =>
+        d.id == bleId ||
+        d.id == nodeId ||
+        _peerDtnIds[d.id] == nodeId);
+
+    _nearbyDevices.add(DTNDevice(
+      id: nodeId,
+      name: name,
+      deviceType: 'BLE',
+      signalStrength: signal,
+      isConnected: connected ?? wasConnected,
+      lastSeen: DateTime.now(),
+    ));
+  }
+
   void _wireDiscoveryCallbacks() {
     ServiceLocator.ble.onDeviceDiscovered = (blePeerId, advName, rssi) {
       final strength     = ((rssi.clamp(-100, -40) + 100) / 60.0).clamp(0.0, 1.0);
@@ -67,25 +99,20 @@ class DTNProvider extends ChangeNotifier {
           _peerNames[_peerDtnIds[blePeerId] ?? ''] ??
           strippedName;
 
-      final dtnId        = _peerDtnIds[blePeerId];
-      final alreadyExists = _nearbyDevices.any(
-          (d) => d.id == blePeerId || (dtnId != null && d.id == dtnId));
+      final advertisedId =
+          RegExp(r'^node_[a-z0-9]{8}$').hasMatch(strippedName)
+              ? strippedName : null;
 
-      if (!alreadyExists) {
-        _nearbyDevices.add(DTNDevice(
-          id: blePeerId, name: resolvedName, deviceType: 'BLE',
-          signalStrength: strength, isConnected: false, lastSeen: DateTime.now(),
-        ));
-        notifyListeners();
-      } else {
-        final idx = _nearbyDevices.indexWhere(
-            (d) => d.id == blePeerId || (dtnId != null && d.id == dtnId));
-        if (idx != -1) {
-          _nearbyDevices[idx] = _nearbyDevices[idx]
-              .copyWith(signalStrength: strength, lastSeen: DateTime.now());
-          notifyListeners();
-        }
-      }
+      final dtnId = _peerDtnIds[blePeerId] ?? advertisedId;
+      final canonicalId = dtnId ?? blePeerId;
+
+      _mergeNearbyDevice(
+        blePeerId,
+        canonicalId,
+        _peerNames[canonicalId] ?? resolvedName,
+        strength: strength,
+      );
+      notifyListeners();
     };
 
     ServiceLocator.ble.onDeviceLost = (peerId) {
@@ -105,6 +132,12 @@ class DTNProvider extends ChangeNotifier {
       prevOnPeerNodeId?.call(blePeerId, dtnNodeId);
 
       _peerDtnIds[blePeerId] = dtnNodeId;
+      _mergeNearbyDevice(
+        blePeerId,
+        dtnNodeId,
+        _peerNames[dtnNodeId] ??
+            _peerNames[blePeerId] ?? dtnNodeId,
+      );
       print('🔄 MAPPING (DTNProvider): $blePeerId → $dtnNodeId');
 
       // registerMapping keeps the DTNProvider's own reverse map in sync
@@ -142,17 +175,9 @@ class DTNProvider extends ChangeNotifier {
       final dtnId = _peerDtnIds[peerId] ?? peerId;
       final name  = _peerNames[dtnId] ?? _peerNames[peerId] ?? dtnId;
 
-      final idx = _nearbyDevices.indexWhere((d) => d.id == peerId || d.id == dtnId);
-      if (idx != -1) {
-        _nearbyDevices[idx] = _nearbyDevices[idx].copyWith(
-            isConnected: true, lastSeen: DateTime.now(), name: name);
-      } else {
-        _nearbyDevices.removeWhere((d) => d.id == peerId);
-        _nearbyDevices.add(DTNDevice(
-          id: dtnId, name: name, deviceType: 'BLE',
-          signalStrength: 0.05, isConnected: true, lastSeen: DateTime.now(),
-        ));
-      }
+      _mergeNearbyDevice(
+        peerId, dtnId, name, connected: true,
+      );
       notifyListeners();
       original?.call(peerId, peerPreds, peerMsgIds);
     };

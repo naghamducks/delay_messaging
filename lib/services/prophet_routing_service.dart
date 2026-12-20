@@ -12,12 +12,14 @@ class ProphetRoutingService {
   final Map<String, double> preds = {};
   final Map<String, double> lastEncounterTime = {};
 
-  double lastAgeUpdate = 0;
+  double lastAgeUpdate =
+      DateTime.now().millisecondsSinceEpoch / 1000.0;
 
   double _now() => DateTime.now().millisecondsSinceEpoch / 1000.0;
 
    
   void updateDeliveryPred(String peerId) {
+    agePreds();
     double now = _now();
     double lastTime = lastEncounterTime[peerId] ?? 0;
 

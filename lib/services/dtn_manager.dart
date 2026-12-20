@@ -40,6 +40,7 @@ class DtnManager {
 
   void _wireBlCallbacks() {
     ble.helloPacketBuilder = () async {
+      routing.agePreds();
       final myMsgIds = [
         ...storage.getMyMessages().map((m) => m.id),
         ...storage.getRelayMessages().map((m) => m.id),
@@ -88,6 +89,7 @@ class DtnManager {
             print('✅ [DtnManager] Flushed msg ${msg.id}');
           } catch (e) {
             print('❌ [DtnManager] Flush failed for ${msg.id}: $e');
+            _pendingOutbound.putIfAbsent(msg.nodeDestination ?? msg.destination, () => []).add(msg);
           }
         }
       });
@@ -156,7 +158,11 @@ class DtnManager {
     for (final msg in toSend) {
       print('📤 [DtnManager] Sending via PROPHET: ${msg.id} → $peerId');
       print('    src=${msg.source} dest=${msg.destination} nodeDest=${msg.nodeDestination}');
-      await ble.sendMessage(peerId, msg);
+      try {
+        await ble.sendMessage(peerId, msg);
+      } catch (e) {
+        print('[DtnManager] Forwarding failed for ${msg.id}: $e');
+      }
     }
 
     // Flush any user-queued messages (sent before mapping was known)
@@ -174,6 +180,7 @@ class DtnManager {
         print('✅ [DtnManager] Flushed ${msg.id}');
       } catch (e) {
         print('❌ [DtnManager] Flush failed ${msg.id}: $e');
+        _pendingOutbound.putIfAbsent(msg.nodeDestination ?? msg.destination, () => []).add(msg);
       }
     }
 
@@ -195,9 +202,13 @@ class DtnManager {
 
     if (bleId != null && ble.isConnected(bleId)) {
       print('📤 [DtnManager] Sending immediately (central path) to $dtnId ($bleId)');
-      await ble.sendMessage(bleId, msg);
-      print('✅ [DtnManager] Sent immediately: ${msg.id}');
-      return true;
+      try {
+        await ble.sendMessage(bleId, msg);
+        print('✅ [DtnManager] Sent immediately: ${msg.id}');
+        return true;
+      } catch (e) {
+        print('[DtnManager] Immediate send failed: $e');
+      }
     }
 
     // Fallback: maybe we know the BLE UUID from _peerDtnIds but reversePeerMap
@@ -213,9 +224,13 @@ class DtnManager {
       // Also fix the reverse map for next time
       _reversePeerMap[dtnId] = bleIdFromDtnIds;
       print('📤 [DtnManager] Sending immediately (peripheral path) to $dtnId ($bleIdFromDtnIds)');
-      await ble.sendMessage(bleIdFromDtnIds, msg);
-      print('✅ [DtnManager] Sent immediately: ${msg.id}');
-      return true;
+      try {
+        await ble.sendMessage(bleIdFromDtnIds, msg);
+        print('✅ [DtnManager] Sent immediately: ${msg.id}');
+        return true;
+      } catch (e) {
+        print('[DtnManager] Immediate send failed: $e');
+      }
     }
 
     print('📪 [DtnManager] Queuing msg ${msg.id} under key "$dtnId"');
@@ -316,8 +331,7 @@ class DtnManager {
     print('🚀 [DtnManager] startBle: starting advertising + scan');
     // Set display name early so MSG packets carry it even before first HELLO build
     ble.myDisplayName = NodeIdentity.displayNameOrId;
-    await ble.startAdvertising(NodeIdentity.displayNameOrId);
-    await ble.startScan();
+    await ble.ensureRunning(NodeIdentity.id);
     print('✅ [DtnManager] startBle complete');
   }
 

@@ -118,7 +118,20 @@ class _AppStartupState extends State<_AppStartup> {
       // Calling startAdvertising before //permissions causes a silent failure that the _isAdvertising guard
       // then permanently blocks from retrying.
       print('📡 Starting BLE advertising + scan...');
-      await ServiceLocator.dtnManager.startBle();
+      try {
+        await ServiceLocator.ble.setup();
+        await ServiceLocator.dtnManager.startBle();
+      } catch (e) {
+        print('BLE initialization failed: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Bluetooth initialization failed. Please restart ReachOut.'),
+            ),
+          );
+        }
+        return;
+      }
       print('✅ BLE started');
     });
   }

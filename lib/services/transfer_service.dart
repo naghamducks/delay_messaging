@@ -55,11 +55,16 @@ class TransferService {
         continue;
       }
 
-      final double myP = routing.getPred(msg.destination);
-      final double peerP = peerPreds[msg.destination] ?? 0;
+      final String destination =
+          msg.nodeDestination ?? msg.destination;
 
-      // PRoPHET condition: forward if peer has better delivery probability
-      final bool shouldForward = peerP >= myP;
+      // Always allow delivery to the final destination.
+      final bool isDestination = peerId == destination;
+
+      final double myP = routing.getPred(destination);
+      final double peerP = peerPreds[destination] ?? 0.0;
+
+      final bool shouldForward = isDestination || peerP >= myP;
 
       print(
         '   ${shouldForward ? "✅" : "❌"} ${msg.id} → ${msg.destination}: '
@@ -76,8 +81,8 @@ class TransferService {
     int _sortByPriorityAndProb(DtnMessage a, DtnMessage b) {
       final int pCompare = b.priority.compareTo(a.priority);
       if (pCompare != 0) return pCompare;
-      final double pA = routing.getPred(a.destination);
-      final double pB = routing.getPred(b.destination);
+      final double pA = routing.getPred(a.nodeDestination ?? a.destination);
+      final double pB = routing.getPred(b.nodeDestination ?? b.destination);
       return pB.compareTo(pA);
     }
 
