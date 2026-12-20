@@ -39,6 +39,6 @@ class ServiceLocator {
     // startAdvertising + startScan are called from main.dart AFTER
     // permissions are granted — otherwise they fail silently and the
     // _isAdvertising guard blocks any retry.
-    await ble.setup();
+    // BLE setup is deferred until permissions are granted.
   }
 }

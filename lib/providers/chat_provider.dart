@@ -239,8 +239,10 @@ class ChatProvider extends ChangeNotifier {
       // Both exist — merge messages into the DTN chat and remove the BLE one
       final bleChat = _chats[bleIdx];
       final dtnChat = _chats[dtnIdx];
-      final mergedMsgs = <Message>{...bleChat.messages, ...dtnChat.messages}
-          .toList()
+      final mergedMsgs = <String, Message>{
+        for (final msg in bleChat.messages) msg.id: msg,
+        for (final msg in dtnChat.messages) msg.id: msg,
+      }.values.toList()
           ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
       _chats[dtnIdx] = dtnChat.copyWith(
         messages:        mergedMsgs,
@@ -258,7 +260,10 @@ class ChatProvider extends ChangeNotifier {
     }
 
     if (_currentChat != null &&
-        (_currentChat!.id == oldBleId || _currentChat!.nodeId == oldBleId)) {
+        (_currentChat!.id == oldBleId ||
+         _currentChat!.nodeId == oldBleId ||
+         _currentChat!.id == newNodeId ||
+         _currentChat!.nodeId == newNodeId)) {
       _currentChat = _chats.firstWhere(
         (c) => c.nodeId == newNodeId || c.id == newNodeId,
         orElse: () => _currentChat!,

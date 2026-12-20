@@ -14,7 +14,6 @@ final _kNotifyCharUuid = UUID.fromString('12345678-1234-1234-1234-1234567890ad')
 class _PeerState {
   bool writeReady  = false;
   bool notifyReady = false;
-  bool helloSent   = false;
 
   bool get isReady => writeReady || notifyReady;
 }
@@ -56,7 +55,7 @@ class BleTransportService {
   final Map<String, GATTCharacteristic> _notifyChars       = {};
   final Map<String, Peripheral>         _discoveredPeers   = {};
   final Map<String, Central>            _connectedCentrals = {};
-  final Map<String, StringBuffer>       _rxBuffers         = {};
+  final Map<String, List<int>>       _rxBuffers         = {};
 
   // FIX: was referenced but never declared
   final Map<String, _PeerState>         _peerState         = {};
@@ -78,6 +77,73 @@ class BleTransportService {
   bool _isSetup       = false;
   bool _isAdvertising = false;
   bool _isScanning    = false;
+  bool _recoveringBle = false;
+  Timer? _recoveryTimer;
+  int _bleEpoch = 0;
+  String? _advertisingNodeId;
+
+  void _resetBleState() {
+    _bleEpoch++;
+    _isAdvertising = false;
+    _isScanning = false;
+    _myNotifyChar = null;
+    _advertisingReady = null;
+
+    _writeChars.clear();
+    _notifyChars.clear();
+    _discoveredPeers.clear();
+    _connectedCentrals.clear();
+    _rxBuffers.clear();
+    _peerState.clear();
+  }
+
+  bool get _bluetoothReady =>
+      _central.state == BluetoothLowEnergyState.poweredOn &&
+      _peripheral.state == BluetoothLowEnergyState.poweredOn;
+
+  Future<void> ensureRunning(String nodeId) async {
+    await setup();
+    _advertisingNodeId = nodeId;
+
+    _recoveryTimer ??= Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => _handleBluetoothState(),
+    );
+
+    await _handleBluetoothState();
+  }
+
+  Future<void> _handleBluetoothState() async {
+    if (!_bluetoothReady) {
+      _resetBleState();
+      return;
+    }
+
+    if (_advertisingNodeId == null ||
+        _recoveringBle ||
+        (_isAdvertising && _isScanning)) return;
+
+    _recoveringBle = true;
+    final epoch = _bleEpoch;
+
+    try {
+      print('[BLE] Starting or restoring Bluetooth services');
+      final scanStarted = await startScan();
+      if (!scanStarted) {
+        print('[BLE] Scan failed to start');
+      }
+
+      if (_bluetoothReady && epoch == _bleEpoch) {
+        await startAdvertising(_advertisingNodeId!);
+      }
+
+      print('[BLE] Status: advertising=$_isAdvertising scanning=$_isScanning');
+    } catch (e) {
+      print('[BLE] Recovery failed: $e');
+    } finally {
+      _recoveringBle = false;
+    }
+  }
 
   // ── Peer-ready helpers ─────────────────────────────────────────────────────
 
@@ -85,18 +151,8 @@ class BleTransportService {
     final p = _peerState[id] ??= _PeerState();
     if (write  != null) p.writeReady  = write;
     if (notify != null) p.notifyReady = notify;
-    _trySendHello(id);
   }
 
-  void _trySendHello(String id) {
-    final p = _peerState[id];
-    if (p == null) return;
-    if (!p.isReady) return;
-    if (p.helloSent) return;
-    if (_myNotifyChar == null) return;
-    p.helloSent = true;
-    _sendHelloToCentral(id);
-  }
 
   // FIX: was called in startAdvertising but never defined
   void _completeAdvertisingReady() {
@@ -115,21 +171,15 @@ class BleTransportService {
       if (Platform.isAndroid && e.state == BluetoothLowEnergyState.unauthorized) {
         try { await _central.authorize(); } catch (_) {}
       }
+      await _handleBluetoothState();
     });
 
     _peripheralStateSub = _peripheral.stateChanged.listen((e) async {
       if (Platform.isAndroid && e.state == BluetoothLowEnergyState.unauthorized) {
         try { await _peripheral.authorize(); } catch (_) {}
       }
+      await _handleBluetoothState();
     });
-
-    if (_central.state != BluetoothLowEnergyState.poweredOn) {
-      await _central.stateChanged
-          .where((e) => e.state == BluetoothLowEnergyState.poweredOn)
-          .first
-          .timeout(const Duration(seconds: 10),
-              onTimeout: () => throw TimeoutException('BT init timeout'));
-    }
 
     _listenCentralEvents();
     _listenPeripheralEvents();
@@ -151,7 +201,8 @@ class BleTransportService {
   // ── Advertising ────────────────────────────────────────────────────────────
 
   Future<void> startAdvertising(String nodeId) async {
-    if (_isAdvertising) return;
+    if (!_bluetoothReady || _isAdvertising) return;
+    final epoch = _bleEpoch;
     _isAdvertising = true;
 
     try {
@@ -204,14 +255,14 @@ class BleTransportService {
       // Set AFTER startAdvertising so _myNotifyChar != null only when
       // the GATT service is fully registered and advertising has started.
       // The retry loop in _sendHelloToCentralWithRetry checks this.
+      if (!_bluetoothReady || epoch != _bleEpoch) {
+        _isAdvertising = false;
+        return;
+      }
       _myNotifyChar = notifyChar;
       print('✅ [BLE] Advertising ready — notifyChar set, completing ready signal');
       _completeAdvertisingReady();
 
-      for (final id in List.from(_connectedCentrals.keys)) {
-        print('🔔 [BLE] Flushing HELLO to already-connected central: $id');
-        _sendHelloToCentral(id);
-      }
     } catch (e) {
       print('❌ [BLE] startAdvertising failed: $e');
       _isAdvertising = false;
@@ -219,12 +270,18 @@ class BleTransportService {
   }
 
   Future<void> stopAdvertising() async {
+    _advertisingNodeId = null;
+    _recoveryTimer?.cancel();
+    _recoveryTimer = null;
     try {
       await _peripheral.stopAdvertising();
       await _peripheral.removeAllServices();
+    } catch (_) {
+    } finally {
       _myNotifyChar = null;
-    } catch (_) {}
-    _isAdvertising = false;
+      _advertisingReady = null;
+      _isAdvertising = false;
+    }
   }
 
   // ── Scanning ───────────────────────────────────────────────────────────────
@@ -235,12 +292,15 @@ class BleTransportService {
     try {
       if (_central.state != BluetoothLowEnergyState.poweredOn) {
         _isScanning = false;
+        print('[BLE] Scan not started: Bluetooth is not powered on');
         return false;
       }
       await _central.startDiscovery();
+      print('[BLE] Scanning started');
       return true;
-    } catch (_) {
+    } catch (e) {
       _isScanning = false;
+      print('[BLE] Scan failed to start: $e');
       return false;
     }
   }
@@ -255,14 +315,26 @@ class BleTransportService {
   void _listenCentralEvents() {
     _discoverySub = _central.discovered.listen((e) {
       final id = e.peripheral.uuid.toString();
+      final hasOurService = e.advertisement.serviceUUIDs.any(
+        (u) => u.toString().toLowerCase() ==
+            _kServiceUuid.toString().toLowerCase(),
+      );
+
+      if (!hasOurService) {
+        final name = e.advertisement.name;
+        if (name?.startsWith('DTN-') == true) {
+          print('[BLE] Ignoring $id ($name): expected service UUID is missing');
+        }
+        return;
+      }
+
       if (!_discoveredPeers.containsKey(id)) {
         _discoveredPeers[id] = e.peripheral;
-        onDeviceDiscovered?.call(id, e.advertisement.name ?? 'DTN Node', e.rssi);
-
-        final hasOurService = e.advertisement.serviceUUIDs.any(
-          (u) => u.toString().toLowerCase() == _kServiceUuid.toString().toLowerCase(),
+        print('[BLE] DTN peer discovered: $id');
+        onDeviceDiscovered?.call(
+          id, e.advertisement.name ?? 'DTN Node', e.rssi,
         );
-        if (hasOurService) _connectToPeer(e.peripheral);
+        _connectToPeer(e.peripheral);
       }
     });
 
@@ -292,7 +364,7 @@ class BleTransportService {
       final id = e.central.uuid.toString();
       if (e.state == ConnectionState.connected) {
         _connectedCentrals[id] = e.central;
-        _sendHelloToCentralWithRetry(id);
+        // Send HELLO after notification subscription.
       } else {
         _connectedCentrals.remove(id);
         _rxBuffers.remove(id);
@@ -307,54 +379,41 @@ class BleTransportService {
       try { await _peripheral.respondWriteRequest(e.request); } catch (_) {}
     });
 
-    _notifyStateSub = _peripheral.characteristicNotifyStateChanged.listen((_) {});
+    _notifyStateSub = _peripheral.characteristicNotifyStateChanged.listen((e) {
+      if (e.characteristic.uuid.toString().toLowerCase() !=
+          _kNotifyCharUuid.toString().toLowerCase()) return;
+
+      final id = e.central.uuid.toString();
+
+      if (e.state) {
+        print('[BLE] Notification subscription ready for $id');
+        _connectedCentrals[id] = e.central;
+        _sendHelloToCentralWithRetry(id);
+      } else {
+        _peerState.remove(id);
+      }
+    });
   }
 
   // ── Connection ─────────────────────────────────────────────────────────────
 
   Future<void> _sendHelloToCentralWithRetry(String centralId) async {
-    // Fast path: notify char already ready.
-    if (_myNotifyChar != null) {
-      await _sendHelloToCentral(centralId);
-      return;
-    }
-
-    // Slow path: advertising hasn't finished yet — wait then retry in a loop.
-    // The central may have connected before startAdvertising completed.
-    // We keep retrying every 2 seconds for up to 30 seconds so the HELLO
-    // is eventually delivered even after a long startup delay.
-    _advertisingReady ??= Completer<void>();
-
-    bool sent = false;
-    for (int attempt = 0; attempt < 15 && !sent; attempt++) {
-      try {
-        await _advertisingReady!.future.timeout(const Duration(seconds: 2));
-      } catch (_) {
-        // timeout on this attempt — check if char is ready yet
-      }
+    for (int attempt = 0; attempt < 15; attempt++) {
+      if (!_connectedCentrals.containsKey(centralId)) return;
 
       if (_myNotifyChar != null) {
-        await _sendHelloToCentral(centralId);
-        sent = true;
-        print('✅ Hello sent to $centralId on attempt ${attempt + 1}');
-      } else {
-        // Still not ready — only keep waiting if central is still connected
-        if (!_connectedCentrals.containsKey(centralId)) {
-          print('⚠️ Central $centralId disconnected before HELLO could be sent');
+        try {
+          await _sendHelloToCentral(centralId);
+          print('[BLE] HELLO sent to $centralId');
           return;
-        }
-        print('⏳ Waiting for advertising ready (attempt ${attempt + 1}) for $centralId');
-
-        // Reset completer for next wait round if it was already completed
-        if (_advertisingReady!.isCompleted) {
-          _advertisingReady = Completer<void>();
+        } catch (e) {
+          print('[BLE] HELLO attempt failed: $e');
         }
       }
-    }
 
-    if (!sent) {
-      print('❌ Gave up waiting to send HELLO to $centralId after 30s');
+      await Future.delayed(const Duration(seconds: 2));
     }
+    print('[BLE] HELLO retries exhausted for $centralId');
   }
 
   Future<void> _connectToPeer(Peripheral peripheral) async {
@@ -405,18 +464,74 @@ class BleTransportService {
     await _writePacket(peerId, packet);
   }
 
+  final Map<String, Future<void>> _txQueues = {};
+
+  Future<void> _serializeTx(
+    String key,
+    Future<void> Function() action,
+  ) {
+    final previous = _txQueues[key] ?? Future<void>.value();
+    final next = previous.then<void>(
+      (_) => action(),
+      onError: (Object e, StackTrace st) => action(),
+    );
+    _txQueues[key] = next;
+    return next.whenComplete(() {
+      if (identical(_txQueues[key], next)) {
+        _txQueues.remove(key);
+      }
+    });
+  }
+
+  Future<void> _notifyPacket(
+    Central central,
+    GATTCharacteristic char,
+    Uint8List raw,
+  ) async {
+    return _serializeTx(
+      'notify:${central.uuid}',
+      () => _notifyPacketInternal(central, char, raw),
+    );
+  }
+
+  Future<void> _notifyPacketInternal(
+    Central central,
+    GATTCharacteristic char,
+    Uint8List raw,
+  ) async {
+    final maxLength =
+        await _peripheral.getMaximumNotifyLength(central);
+
+    if (maxLength <= 0) {
+      throw StateError('Invalid BLE notification length');
+    }
+
+    for (int start = 0; start < raw.length; start += maxLength) {
+      final end = start + maxLength < raw.length
+          ? start + maxLength
+          : raw.length;
+
+      await _peripheral.notifyCharacteristic(
+        central,
+        char,
+        value: raw.sublist(start, end),
+      );
+    }
+  }
+
   Future<void> _sendHelloToCentral(String centralId) async {
     final central = _connectedCentrals[centralId];
     final char    = _myNotifyChar;
-    if (central == null || char == null) return;
+    if (central == null || char == null) throw StateError("HELLO path unavailable");
 
     final packet = await _buildHelloPacket();
     final raw = Uint8List.fromList(utf8.encode('${jsonEncode(packet)}\n'));
 
     try {
-      await _peripheral.notifyCharacteristic(central, char, value: raw);
+      await _notifyPacket(central, char, raw);
     } catch (e) {
       print('❌ notifyCharacteristic FAILED: $e');
+      rethrow;
     }
   }
 
@@ -444,13 +559,15 @@ class BleTransportService {
       print('   → path: peripheral→notify');
       final raw = Uint8List.fromList(utf8.encode('${jsonEncode(packet)}\n'));
       try {
-        await _peripheral.notifyCharacteristic(central, _myNotifyChar!, value: raw);
+        await _notifyPacket(central, _myNotifyChar!, raw);
         print('✅ [BLE sendMessage] notify sent for ${msg.id}');
       } catch (e) {
         print('❌ [BLE sendMessage] notify failed for ${msg.id}: $e');
+        rethrow;
       }
     } else {
       print('❌ [BLE sendMessage] NO SEND PATH for $peerId — writeChar=$writeChar peripheral=$peripheral central=$central myNotifyChar=${_myNotifyChar != null}');
+      throw StateError("BLE send path unavailable");
     }
   }
 
@@ -460,7 +577,7 @@ class BleTransportService {
     if (central == null || char == null) return;
     final raw = Uint8List.fromList(utf8.encode('${jsonEncode(_msgToPacket(msg))}\n'));
     try {
-      await _peripheral.notifyCharacteristic(central, char, value: raw);
+      await _notifyPacket(central, char, raw);
     } catch (_) {}
   }
 
@@ -481,16 +598,29 @@ class BleTransportService {
     'createdAt':       msg.createdAt.toIso8601String(),
   };
 
-  Future<void> _writePacket(String peerId, Map<String, dynamic> packet) async {
+  Future<void> _writePacket(String peerId, Map<String, dynamic> packet) {
+    return _serializeTx(
+      'write:$peerId',
+      () => _writePacketInternal(peerId, packet),
+    );
+  }
+
+  Future<void> _writePacketInternal(String peerId, Map<String, dynamic> packet) async {
     final char       = _writeChars[peerId];
     final peripheral = _discoveredPeers[peerId];
-    if (char == null || peripheral == null) return;
+    if (char == null || peripheral == null) {
+      throw StateError('BLE write path unavailable');
+    }
 
     final raw          = Uint8List.fromList(utf8.encode('${jsonEncode(packet)}\n'));
     final fragmentSize = await _central.getMaximumWriteLength(
       peripheral,
       type: GATTCharacteristicWriteType.withoutResponse,
     );
+
+    if (fragmentSize <= 0) {
+      throw StateError('Invalid BLE write length');
+    }
 
     var start = 0;
     while (start < raw.length) {
@@ -503,7 +633,7 @@ class BleTransportService {
           type: GATTCharacteristicWriteType.withoutResponse,
         );
       } catch (_) {
-        return;
+        rethrow;
       }
       start = end;
     }
@@ -513,13 +643,17 @@ class BleTransportService {
 
   void _onData(String peerId, Uint8List data) {
     print('📡 [BLE _onData] from=$peerId bytes=${data.length}');
-    final buf     = _rxBuffers[peerId] ??= StringBuffer();
-    final decoded = utf8.decode(data, allowMalformed: false);
-    buf.write(decoded);
+    final buf = _rxBuffers[peerId] ??= <int>[];
+    buf.addAll(data);
 
-    final frames = buf.toString().split('\n');
-    _rxBuffers[peerId] = StringBuffer(frames.removeLast());
-    print('📡 [BLE _onData] frames to process: ${frames.where((f) => f.trim().isNotEmpty).length}');
+    final frames = <String>[];
+    int boundary;
+
+    while ((boundary = buf.indexOf(10)) >= 0) {
+      final bytes = buf.sublist(0, boundary);
+      buf.removeRange(0, boundary + 1);
+      frames.add(utf8.decode(bytes, allowMalformed: true));
+    }
 
     for (final frame in frames) {
       if (frame.trim().isEmpty) continue;
@@ -575,21 +709,8 @@ class BleTransportService {
         print('   id=${map['id']} src=${map['source']} dest=${map['destination']} nodeDest=${map['nodeDestination']}');
         print('   payload=${map['payload']} ttl=${map['ttl']} priority=${map['priority']}');
 
-        // Learn BLE UUID → DTN ID mapping from the message source field.
-        // This handles the case where a MSG arrives before any HELLO was
-        // exchanged (e.g. peripheral never sent HELLO back in time).
-        final msgSrc = map['source'] as String?;
-        if (msgSrc != null && msgSrc.isNotEmpty && msgSrc.startsWith('node_')) {
-          print('📡 [BLE] Learning mapping from MSG: $peerId → $msgSrc');
-          onPeerNodeId?.call(peerId, msgSrc);
-        }
-
-        // Also learn the sender display name if included in MSG
-        final senderName = map['senderName'] as String?;
-        if (senderName != null && senderName.isNotEmpty && msgSrc != null) {
-          print('📡 [BLE] Learning display name from MSG: $msgSrc = $senderName');
-          onPeerDisplayName?.call(peerId, senderName);
-        }
+        // Peer identity and display name are learned from HELLO.
+        // A relayed message's source is not the immediate BLE transmitter.
 
         try {
           final msg = DtnMessage(
