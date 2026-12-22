@@ -155,10 +155,14 @@ Suggested test scenarios include:
 Actual results depend on device hardware, operating-system restrictions, Bluetooth conditions, routing configuration, and relay availability.
 
 Devices its tested on:
-oppo A5i Andriod 14
-Samsung s23 ultra Andriod 17
-Samsung A22 Andriod 11
-samsung A17 Andriod 15
+
+oppo A5i Android 14
+
+Samsung s23 ultra Android 17
+
+Samsung A22 Android 11
+
+Samsung A17 Android 15
 
 Bluetooth version used: Bluetooth 5.3 (A2DP, LE)
 
